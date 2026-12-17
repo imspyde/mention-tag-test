@@ -37,19 +37,43 @@ def peak_mb() -> int:
     return kb // 1024 if os.uname().sysname == "Linux" else kb // 2**20
 
 
+def disk_report(log):
+    import shutil
+    for d in ("/tmp", os.getcwd(), os.path.expanduser("~"), "/dev/shm", "/srv"):
+        try:
+            u = shutil.disk_usage(d)
+            log(f"disk {d}: free {u.free // 2**20} MB of {u.total // 2**20} MB")
+        except OSError as e:
+            log(f"disk {d}: {e}")
+    if os.path.exists("/proc/meminfo"):
+        with open("/proc/meminfo") as f:
+            log(" | ".join(l.strip() for l in f.readlines()[:3]))
+
+
 def tagger(log):
+    # revision: the runner's /tmp has about 537 MB free and the fp32 model is 739 MB, so the model is read
+    # straight into memory (no file) and ONNX Runtime loads it from bytes
+    import io
+    import httpx
     import numpy as np
     import onnxruntime as ort
-    from huggingface_hub import hf_hub_download
     from tokenizers import Tokenizer
     t = time.time()
-    path = hf_hub_download(REPO, "onnx/model.onnx")
-    tok = Tokenizer.from_file(hf_hub_download(REPO, "onnx/tokenizer.json"))
-    log(f"download/check {time.time() - t:.1f} s")
+    base = f"https://huggingface.co/{REPO}/resolve/main/onnx/"
+    buf = io.BytesIO()
+    with httpx.stream("GET", base + "model.onnx", follow_redirects=True, timeout=120) as r:
+        r.raise_for_status()
+        for chunk in r.iter_bytes(1 << 20):
+            buf.write(chunk)
+    tj = httpx.get(base + "tokenizer.json", follow_redirects=True, timeout=60).text
+    tok = Tokenizer.from_str(tj)
+    tok.enable_truncation(512)
+    log(f"download {buf.tell() // 2**20} MB in {time.time() - t:.1f} s, peak {peak_mb()} MB")
     t = time.time()
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 2
-    sess = ort.InferenceSession(path, opts, providers=["CPUExecutionProvider"])
+    opts.intra_op_num_threads = os.cpu_count() or 1
+    sess = ort.InferenceSession(buf.getvalue(), opts, providers=["CPUExecutionProvider"])
+    del buf
     names = [i.name for i in sess.get_inputs()]
     log(f"model load {time.time() - t:.1f} s, inputs {names}, peak {peak_mb()} MB")
 
@@ -73,13 +97,20 @@ def tagger(log):
 
 
 @wf.node(depends=[start],
-         execution=Execution(machine="gp-2", timeout_secs=900),
+         execution=Execution(machine="gp-2", timeout_secs=120),
+         retry=Retry(max_attempts=1))
+def disk(start: Start, ctx: Ctx) -> dict:
+    ctx.log.info(f"gp-2: cpus {os.cpu_count()}")
+    disk_report(ctx.log.info)
+    return {"ok": True}
+
+
+@wf.node(depends=[start],
+         execution=Execution(machine="gp-4", timeout_secs=900),
          retry=Retry(max_attempts=1))
 def tag(start: Start, ctx: Ctx) -> dict:
-    os.environ.setdefault("HF_HOME", "/tmp/hf")
-    hub = os.path.join(os.environ["HF_HOME"], "hub")
-    cached = os.path.isdir(hub) and any("deberta" in d for d in os.listdir(hub))
-    ctx.log.info(f"model cached before the run: {cached}, cpus {os.cpu_count()}")
+    disk_report(ctx.log.info)
+    ctx.log.info(f"gp-4: cpus {os.cpu_count()}")
     t0 = time.time()
     run = tagger(ctx.log.info)
     out = []
@@ -88,8 +119,5 @@ def tag(start: Start, ctx: Ctx) -> dict:
         label, score = run(text)
         out.append({"text": text, "label": label, "score": round(score, 3)})
         ctx.log.info(f"{time.time() - t:.2f} s  {label} {score:.2f}  {text[:40]}")
-    size = sum(os.path.getsize(os.path.join(d, f))
-               for d, _, fs in os.walk(os.environ["HF_HOME"]) for f in fs)
-    ctx.log.info(f"done: peak {peak_mb()} MB, model files {size // 2**20} MB, "
-                 f"total {time.time() - t0:.1f} s")
+    ctx.log.info(f"done: peak {peak_mb()} MB, total {time.time() - t0:.1f} s")
     return {"tags": out, "peak_mb": peak_mb()}
