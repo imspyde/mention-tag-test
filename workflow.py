@@ -53,27 +53,32 @@ def disk_report(log):
 def tagger(log):
     # revision: the runner's /tmp has about 537 MB free and the fp32 model is 739 MB, so the model is read
     # straight into memory (no file) and ONNX Runtime loads it from bytes
-    import io
     import httpx
     import numpy as np
     import onnxruntime as ort
     from tokenizers import Tokenizer
+    # runs 2-3: gp-4 has 1 GB in /tmp, so the 739 MB model fits on disk; is /tmp kept between runs?
+    path = "/tmp/model/model.onnx"
+    cached = os.path.exists(path)
+    log(f"model file there before the run: {cached}")
     t = time.time()
     base = f"https://huggingface.co/{REPO}/resolve/main/onnx/"
-    buf = io.BytesIO()
-    with httpx.stream("GET", base + "model.onnx", follow_redirects=True, timeout=120) as r:
-        r.raise_for_status()
-        for chunk in r.iter_bytes(1 << 20):
-            buf.write(chunk)
+    if not cached:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with httpx.stream("GET", base + "model.onnx", follow_redirects=True,
+                          timeout=120) as r, open(path, "wb") as f:
+            r.raise_for_status()
+            for chunk in r.iter_bytes(1 << 20):
+                f.write(chunk)
     tj = httpx.get(base + "tokenizer.json", follow_redirects=True, timeout=60).text
     tok = Tokenizer.from_str(tj)
     tok.enable_truncation(512)
-    log(f"download {buf.tell() // 2**20} MB in {time.time() - t:.1f} s, peak {peak_mb()} MB")
+    log(f"download {os.path.getsize(path) // 2**20} MB in {time.time() - t:.1f} s, peak {peak_mb()} MB")
     t = time.time()
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = os.cpu_count() or 1
-    sess = ort.InferenceSession(buf.getvalue(), opts, providers=["CPUExecutionProvider"])
-    del buf
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC  # quicker load on 1 CPU
+    sess = ort.InferenceSession(path, opts, providers=["CPUExecutionProvider"])
     names = [i.name for i in sess.get_inputs()]
     log(f"model load {time.time() - t:.1f} s, inputs {names}, peak {peak_mb()} MB")
 
